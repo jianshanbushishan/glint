@@ -175,6 +175,7 @@ impl Drop for Platform {
 struct Engine {
     tray_window: HWND,
     events: Sender<PlatformEvent>,
+    clicks: Sender<MouseButton>,
     config: Option<RuntimeConfig>,
     paused: bool,
     recording: bool,
@@ -257,10 +258,8 @@ impl Engine {
                                 self.recording = false;
                                 self.recording_pending = true;
                             }
-                        } else if !stroke.recording
-                            && let Err(e) = replay_click(button)
-                        {
-                            self.error(e);
+                        } else if !stroke.recording && self.clicks.send(button).is_err() {
+                            self.error(anyhow!("Mouse click replay thread stopped"));
                         }
                     }
                 }
@@ -395,10 +394,25 @@ fn engine_thread(
     let overlay = Overlay::start(events.clone())?;
     TRAY_EVENTS.with(|s| *s.borrow_mut() = Some(events.clone()));
     let tray = Tray::new()?;
+    // SendInput can wait for low-level hooks. Let the hook return immediately
+    // and replay complete down/up pairs in release order on a separate thread.
+    let (clicks, pending_clicks) = unbounded();
+    let replay_errors = events.clone();
+    let replay = thread::Builder::new()
+        .name("glint-click-replay".into())
+        .spawn(move || {
+            for button in pending_clicks {
+                if let Err(error) = replay_click(button) {
+                    let _ = replay_errors.try_send(PlatformEvent::Error(format!("{error:#}")));
+                }
+            }
+        })
+        .context("Start mouse click replay thread")?;
     ENGINE.with(|s| {
         *s.borrow_mut() = Some(Engine {
             tray_window: tray.window,
             events,
+            clicks,
             config: None,
             paused: false,
             recording: false,
@@ -411,8 +425,10 @@ fn engine_thread(
     let hook =
         unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), GetModuleHandleW(null()), 0) };
     if hook.is_null() {
+        let error = native_error("Install global mouse hook");
         ENGINE.with(|s| s.borrow_mut().take());
-        return Err(native_error("Install global mouse hook"));
+        let _ = replay.join();
+        return Err(error);
     }
     REQUESTS.with(|s| *s.borrow_mut() = Some(receiver));
     let _ = ready.send(Ok((unsafe { GetCurrentThreadId() }, tray.window as usize)));
@@ -444,6 +460,7 @@ fn engine_thread(
         UnhookWindowsHookEx(hook);
     }
     ENGINE.with(|s| s.borrow_mut().take());
+    let _ = replay.join();
     REQUESTS.with(|s| s.borrow_mut().take());
     drop(tray);
     TRAY_EVENTS.with(|s| s.borrow_mut().take());
@@ -1008,22 +1025,80 @@ unsafe extern "system" fn tray_proc(
 #[cfg(test)]
 mod tray_tests {
     use super::*;
-    #[test]
-    #[ignore = "creates a temporary native trail window on the desktop"]
-    fn recording_queue_overflow_allows_retry_before_waiting_for_controller() {
+    fn test_engine() -> (Engine, Receiver<PlatformEvent>, Receiver<MouseButton>) {
         let (events, received) = bounded(1);
+        let (clicks, pending_clicks) = unbounded();
         let overlay = Overlay::start(events.clone()).unwrap();
-        let mut engine = Engine {
+        let engine = Engine {
             tray_window: null_mut(),
             events,
+            clicks,
             config: Some(RuntimeConfig::new(&Config::default()).unwrap()),
             paused: false,
-            recording: true,
+            recording: false,
             recording_pending: false,
             lost_events: 0,
             capture: Capture::default(),
             overlay,
         };
+        (engine, received, pending_clicks)
+    }
+
+    #[test]
+    #[ignore = "creates a temporary native trail window on the desktop"]
+    fn only_plain_clicks_are_queued_for_replay() {
+        let (mut engine, events, clicks) = test_engine();
+        let data: MSLLHOOKSTRUCT = unsafe { zeroed() };
+        // Hold off consuming the queue until both releases have returned.
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            engine
+                .capture
+                .begin(button, Point::default(), GestureContext::default(), false);
+            let up = if button == MouseButton::Right {
+                WM_RBUTTONUP
+            } else {
+                WM_MBUTTONUP
+            };
+            assert!(engine.handle(up, &data));
+            assert!(!engine.handle(up, &data));
+        }
+        assert_eq!(
+            clicks.try_iter().collect::<Vec<_>>(),
+            [MouseButton::Right, MouseButton::Middle]
+        );
+
+        let mut moved = data;
+        moved.pt.x = 100;
+        engine.capture.begin(
+            MouseButton::Right,
+            Point::default(),
+            GestureContext::default(),
+            false,
+        );
+        assert!(engine.handle(WM_RBUTTONUP, &moved));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(PlatformEvent::Gesture {
+                recording: false,
+                ..
+            })
+        ));
+        engine.capture.begin(
+            MouseButton::Right,
+            Point::default(),
+            GestureContext::default(),
+            true,
+        );
+        assert!(engine.handle(WM_RBUTTONUP, &data));
+        assert!(clicks.is_empty());
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    #[ignore = "creates a temporary native trail window on the desktop"]
+    fn recording_queue_overflow_allows_retry_before_waiting_for_controller() {
+        let (mut engine, received, _clicks) = test_engine();
+        engine.recording = true;
         engine
             .events
             .try_send(PlatformEvent::Error("full".into()))
